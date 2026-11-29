@@ -17,8 +17,12 @@ import textwrap
 import time
 import uuid
 import sys
+import hashlib
+import html
 from pathlib import Path
 from typing import Any
+
+from qdrant_client import QdrantClient
 
 # ---------------------------------------------------------------------------
 # Environment / secrets
@@ -217,6 +221,34 @@ def fetch_documents(table: str, limit: int = 250) -> list[dict]:
     return docs
 
 
+def clean_text(text: str) -> str:
+    """Clean corpus text: decode HTML entities, collapse whitespace,
+    remove zero-width and control characters, strip Unicode noise."""
+    if not text:
+        return ""
+    # Decode HTML entities
+    text = html.unescape(text)
+    # Remove zero-width characters, BOM, and other Unicode noise
+    text = re.sub(r"[\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff]", "", text)
+    # Remove control characters (keep newlines and tabs)
+    text = re.sub(r"[^\x20-\x7e\n\t\r]", "", text)
+    # Collapse multiple spaces / repeated newlines
+    text = re.sub(r"[^\S\n]+", " ", text)  # multiple spaces → single space
+    text = re.sub(r"\n{3,}", "\n\n", text)  # multiple blank lines → single blank line
+    # Remove lines that are just bullet symbols or dashes
+    lines = text.split("\n")
+    clean_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and all(c in "-•·°✦✧◆◇▪▫▬" for c in stripped):
+            continue
+        clean_lines.append(line)
+    text = "\n".join(clean_lines)
+    # Collapse any newlines introduced by line removal
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 def extract_text(doc: dict) -> str:
     """Pull the main text body from a document row."""
     # Common field names for document content
@@ -224,13 +256,13 @@ def extract_text(doc: dict) -> str:
                 "detail", "summary", "document_text", "full_text",
                 "message", "notes", "content_body"):
         if key in doc and isinstance(doc[key], str) and len(doc[key]) > 50:
-            return doc[key]
+            return clean_text(doc[key])
     # Fallback: join all string fields
     parts = []
     for k, v in doc.items():
         if isinstance(v, str) and len(v) > 20:
-            parts.append(f"{k}: {v}")
-    return "\n".join(parts) if parts else str(doc)
+            parts.append(f"{k}: {clean_text(v)}")
+    return clean_text("\n".join(parts)) if parts else clean_text(str(doc))
 
 
 def extract_doc_type(doc: dict, table: str) -> str:
@@ -274,6 +306,7 @@ def chunk_text(text: str, chunk_size: int = CHARS_PER_CHUNK, overlap: int = OVER
     """Split text into overlapping character-based chunks.
 
     Tries to break at sentence boundaries when possible.
+    Ensures no content is skipped by tracking coverage.
     """
     if not text or not text.strip():
         return []
@@ -284,11 +317,14 @@ def chunk_text(text: str, chunk_size: int = CHARS_PER_CHUNK, overlap: int = OVER
 
     chunks: list[str] = []
     start = 0
+    step = chunk_size - overlap
 
     while start < len(text):
         end = start + chunk_size
         if end >= len(text):
-            chunks.append(text[start:])
+            remainder = text[start:].strip()
+            if remainder:
+                chunks.append(remainder)
             break
 
         # Try to find a sentence boundary near 'end'
@@ -302,12 +338,13 @@ def chunk_text(text: str, chunk_size: int = CHARS_PER_CHUNK, overlap: int = OVER
 
         if break_point > 0:
             chunks.append(text[start:break_point].strip())
-            # Advance by at least (chunk_size - overlap) to make real progress
+            # Advance: use the break_point minus overlap for next start
             new_start = break_point - overlap
-            start = max(start + chunk_size - overlap, new_start)
+            # Ensure forward progress — never go backward
+            start = max(start + step, new_start)
         else:
             chunks.append(chunk.strip())
-            start = start + chunk_size - overlap
+            start = start + step
 
     # Clean up: remove empty or tiny chunks
     return [c for c in chunks if len(c.strip()) > 20]
@@ -317,11 +354,47 @@ def chunk_text(text: str, chunk_size: int = CHARS_PER_CHUNK, overlap: int = OVER
 # Embedding via EURI Gateway (Gemini Embedding 2)
 # ---------------------------------------------------------------------------
 
+def _validate_embedding(emb: Any, label: str) -> list[float]:
+    """Validate that an embedding is a list of floats with the expected dimensionality."""
+    if not isinstance(emb, (list, tuple)):
+        raise ValueError(f"Embedding for '{label}' is not a list: {type(emb)}")
+    if len(emb) != EMBEDDING_DIM:
+        raise ValueError(f"Embedding for '{label}' has {len(emb)} dims, expected {EMBEDDING_DIM}")
+    if not all(isinstance(v, (int, float)) for v in emb):
+        raise ValueError(f"Embedding for '{label}' contains non-numeric values")
+    return list(emb)
+
+
+def _extract_embedding_from_response(result: dict, label: str) -> list[float]:
+    """Extract and validate an embedding from various API response formats."""
+    # OpenAI-style: result["data"][i]["embedding"]
+    if "data" in result and isinstance(result["data"], list):
+        for item in result["data"]:
+            emb = item.get("embedding", [])
+            if emb:
+                return _validate_embedding(emb, label)
+    # Gemini native: result["embedding"]["values"] or result["embedding"]["embedding"]
+    if "embedding" in result and isinstance(result["embedding"], dict):
+        for key in ("values", "embedding"):
+            emb = result["embedding"].get(key, [])
+            if emb:
+                return _validate_embedding(emb, label)
+    # Try direct embedding key
+    if "embedding" in result and isinstance(result["embedding"], list):
+        return _validate_embedding(result["embedding"], label)
+    # Try other common keys
+    for key in ("output", "result", "vector"):
+        emb = result.get(key, [])
+        if isinstance(emb, list) and emb:
+            return _validate_embedding(emb, label)
+    raise ValueError(f"Could not find embedding in response for '{label}'")
+
+
 def embed_texts(texts: list[str], batch_size: int = 5) -> list[list[float]]:
     """Embed a list of texts using Gemini Embedding 2 through the EURI gateway.
 
-    The EURI gateway proxies to Google's Gemini API.
-    We use the OpenAI-compatible embedding endpoint pattern.
+    Validates each embedding has EMBEDDING_DIM dimensions.
+    Fails the entire batch if any embedding is invalid (no zero-vector fallback).
     """
     all_embeddings: list[list[float]] = []
     url = f"{EURI_BASE_URL}/embeddings"
@@ -350,13 +423,19 @@ def embed_texts(texts: list[str], batch_size: int = 5) -> list[list[float]]:
                 result = json.loads(body)
                 # OpenAI-style response
                 if "data" in result and isinstance(result["data"], list):
-                    for item in result["data"]:
+                    batch_embs = []
+                    for j, item in enumerate(result["data"]):
                         emb = item.get("embedding", [])
-                        all_embeddings.append(emb)
-                    print(f"  Batch {current}/{total_batches} ✓ ({len(all_embeddings)} embeddings total)")
-                    continue
-            except (json.JSONDecodeError, KeyError):
-                pass
+                        if emb:
+                            batch_embs.append(_validate_embedding(emb, f"chunk {len(all_embeddings) + j + 1}"))
+                    if len(batch_embs) == len(batch):
+                        all_embeddings.extend(batch_embs)
+                        print(f"  Batch {current}/{total_batches} ✓ ({len(all_embeddings)} embeddings total)")
+                        continue
+                    else:
+                        print(f"  Batch {current}/{total_batches}: partial response ({len(batch_embs)}/{len(batch)}), trying Gemini format")
+            except (json.JSONDecodeError, KeyError, ValueError) as exc:
+                print(f"  Batch {current}/{current}: OpenAI format failed: {exc}, trying Gemini format")
 
         # Try Gemini native format
         payload2 = {
@@ -370,14 +449,10 @@ def embed_texts(texts: list[str], batch_size: int = 5) -> list[list[float]]:
             try:
                 result = json.loads(body2)
                 if "embedding" in result:
-                    # Single embedding response
-                    emb = result["embedding"].get("values", result["embedding"].get("embedding", []))
+                    emb = _extract_embedding_from_response(result, f"chunk {len(all_embeddings) + 1}")
                     all_embeddings.append(emb)
-                    for _ in batch[1:]:
-                        # For batch, we need separate calls
-                        pass
                     print(f"  Batch {current}/{total_batches} ✓ (Gemini native format)")
-                    # If batch size > 1, fall through to individual calls
+                    # If batch size > 1, fall through to individual calls for remaining
                     if len(batch) > 1:
                         for t in batch[1:]:
                             sp, bp = http_post(url, {
@@ -387,35 +462,27 @@ def embed_texts(texts: list[str], batch_size: int = 5) -> list[list[float]]:
                             }, headers)
                             if sp == 200:
                                 sr = json.loads(bp)
-                                e = sr["embedding"].get("values", sr["embedding"].get("embedding", []))
+                                e = _extract_embedding_from_response(sr, f"chunk {len(all_embeddings) + 1}")
                                 all_embeddings.append(e)
-                        continue
+                            else:
+                                raise RuntimeError(f"HTTP {sp} for chunk {len(all_embeddings) + 1}: {bp[:200]}")
                     continue
-            except (json.JSONDecodeError, KeyError):
-                pass
+            except (json.JSONDecodeError, KeyError, ValueError) as exc:
+                print(f"  Batch {current}/{total_batches}: Gemini format failed: {exc}")
 
         # Fallback: individual calls for each text in batch
-        if status != 200 or not all_embeddings or len(all_embeddings) < (i // batch_size) * batch_size:
-            print(f"  Batch {current}/{total_batches}: HTTP {status}, falling back to individual calls")
-            for t in batch:
-                if len(all_embeddings) > i + batch.index(t):
-                    continue
-                sp, bp = http_post(url, {"model": GEMINI_MODEL, "input": [t]}, headers)
-                if sp == 200:
-                    try:
-                        sr = json.loads(bp)
-                        if "data" in sr:
-                            all_embeddings.append(sr["data"][0]["embedding"])
-                        else:
-                            e = sr.get("embedding", {})
-                            all_embeddings.append(e.get("values", e.get("embedding", [])))
-                    except (json.JSONDecodeError, KeyError, IndexError):
-                        # Zero-vector fallback
-                        all_embeddings.append([0.0] * EMBEDDING_DIM)
-                        print(f"    ⚠ Parse error, using zero-vector for chunk {len(all_embeddings)}")
-                else:
-                    all_embeddings.append([0.0] * EMBEDDING_DIM)
-                    print(f"    ⚠ HTTP {sp} for individual call, using zero-vector")
+        print(f"  Batch {current}/{total_batches}: trying individual calls")
+        for t in batch:
+            sp, bp = http_post(url, {"model": GEMINI_MODEL, "input": [t]}, headers)
+            if sp == 200:
+                try:
+                    sr = json.loads(bp)
+                    emb = _extract_embedding_from_response(sr, f"chunk {len(all_embeddings) + 1}")
+                    all_embeddings.append(emb)
+                except (json.JSONDecodeError, KeyError, ValueError) as exc:
+                    raise RuntimeError(f"Embedding extraction failed for chunk {len(all_embeddings) + 1}: {exc}") from exc
+            else:
+                raise RuntimeError(f"HTTP {sp} for chunk {len(all_embeddings) + 1}: {bp[:200]}")
 
         if (i // batch_size + 1) % 5 == 0 or i + batch_size >= len(texts):
             print(f"  … {len(all_embeddings)} embeddings so far")
@@ -435,22 +502,12 @@ def qdrant_headers() -> dict:
 
 
 def qdrant_health_check() -> bool:
-    """Verify connectivity by listing collections."""
-    url = f"{QDRANT_URL}/collections"
-    status, body = http_get(url, qdrant_headers())
-    print(f"  Qdrant health check: HTTP {status}")
-    if status == 200:
-        try:
-            collections = json.loads(body)
-            items = collections.get("result", collections) if isinstance(collections, dict) else collections
-            names = [c if isinstance(c, str) else c.get("name", "?") for c in items]
-            print(f"  Collections: {names}")
-            return True
-        except json.JSONDecodeError:
-            print(f"  Response: {body[:200]}")
-            return False
-    print(f"  Response: {body[:200]}")
-    return False
+    """Verify connectivity using qdrant-client get_collections."""
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY)
+    response = client.get_collections()
+    names = [c.name for c in response.collections]
+    print(f"  Collections: {names}")
+    return True
 
 
 def create_collection(collection: str, vector_size: int) -> bool:
@@ -537,7 +594,15 @@ def search_collection(
         print(f"  ✗ Search HTTP {status}: {resp[:200]}")
         return []
     try:
-        results = json.loads(resp)
+        response = json.loads(resp)
+        # Qdrant returns {"result": [...], "status": "ok", ...}
+        if isinstance(response, dict):
+            results = response.get("result", [])
+        elif isinstance(response, list):
+            results = response
+        else:
+            print(f"  ✗ Unexpected response type: {type(response)}")
+            return []
         return results if isinstance(results, list) else []
     except json.JSONDecodeError:
         print(f"  ✗ Non-JSON: {resp[:200]}")

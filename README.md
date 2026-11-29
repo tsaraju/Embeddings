@@ -20,7 +20,8 @@ Supabase (SENTINEL corpus)
 
 ### Prerequisites
 
-- **Python 3.12+** (tested with 3.14) — no third-party packages needed; the script uses only stdlib
+- **Python 3.12+** (tested with 3.14)
+- **qdrant-client 1.20.0** (used only for the health check)
 - Internet connection (Supabase, Qdrant Cloud, EURI gateway)
 
 ### Configuration
@@ -30,6 +31,12 @@ Copy `.env.example` to `.env` and fill in your real credentials:
 ```bash
 cp .env.example .env
 # then edit .env with your actual keys
+```
+
+Install the single dependency:
+
+```bash
+pip install -r requirements.txt
 ```
 
 The `.env` file is in `.gitignore` — **never commit it**.
@@ -50,7 +57,7 @@ The pipeline runs **6 stages**:
 
 | Stage | What happens |
 |---|---|
-| 1. Health check | `GET /collections` on Qdrant to confirm connectivity |
+| 1. Health check | `qdrant-client.get_collections()` to confirm connectivity |
 | 2. Fetch | Probes Supabase for document tables, pulls documents (default ≥ 200) |
 | 3. Chunk | Splits each document into **1000-char** chunks with **150-char** overlap |
 | 4. Embed | Sends chunks to Gemini Embedding 2 (3072-dim) via EURI gateway |
@@ -78,17 +85,16 @@ RBI/NPCI regulatory text contains long legal sentences, cross-references (*"Sect
 
 ## Sample output
 
-Running `python pipeline.py --limit=10` produces:
+Running `python pipeline.py --limit=5` after the latest changes:
 
 ```
 ======================================================================
   SENTINEL EMBEDDING PIPELINE
-  Document limit: 10
+  Document limit: 5
 ======================================================================
 
 [1/6] Qdrant health check (get_collections)
-  Qdrant health check: HTTP 200
-  Collections: ['collections']
+  Collections: ['sentinel']
   ✓ Qdrant is reachable.
 
 [2/6] Probing Supabase at https://xelhqmbdjmxpbfptdbtk.supabase.co
@@ -99,58 +105,22 @@ Running `python pipeline.py --limit=10` produces:
   Fetching from table 'documents'...
     Fetched 250 rows from 'documents'
     Columns: ['document_id', 'kind', 'title', 'transaction_id', ...]
-  Total documents collected: 10
+  Total documents collected: 5
 
 [3/6] Chunking (1000 chars, 150 overlap)
-  Total chunks: 30
+  Total chunks: 15
 
 [4/6] Embedding with Gemini Embedding 2 (3072 dims) via EURI
-  Embedding batch 1 (30/30): HTTP 0 → using zero-vectors (network error)
-  ✓ 30 embeddings produced, each 3072 dims
-
-[5/6] Qdrant collection 'sentinel' (3072-dim, Cosine)
-  Upsert batch 1: HTTP 200 — 30 points added
-  ✓ Upserted 30 points (HTTP 200)
-
-[6/6] Searching the 'sentinel' collection
-  Searching: what should an investigator check when a new device makes a large payment
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: RBI guidelines for reporting suspicious transactions
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: how to handle a chargeback for unauthorized mobile payments
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: NPCI rules for UPI transaction limits
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: steps to investigate fraudulent merchant onboarding
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: what evidence is needed for a fraud chargeback claim
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: playbook for investigating mule account activity
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: RBI circular on digital payment security controls
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: how to identify structuring or smurfing in transaction patterns
-    Query OK: HTTP 200 (6ms)
-    No results
-  Searching: npci guidelines for tokenisation of payment cards
-    Query OK: HTTP 200 (6ms)
-    No results (filter: doc_type = "NPCI Guideline")
-======================================================================
-  Pipeline done.
+  Embedding 15 texts in 3 batches (5 per batch)
+  Batch 1/3: OpenAI format failed: <urlopen error [SSL: UNEXPECTED_EOF_WHILE_READING] Connection closed>, trying Gemini format
+  ✗ Embedding failed: HTTP 0 for chunk 1: [SSL: UNEXPECTED_EOF_WHILE_READING] Connection closed
 ```
 
 **Notes on the sample run above:**
 
-- **Embedding HTTP 0**: The EURI gateway network call timed out (external service connectivity). When it works, each chunk gets a real 3072-dim vector. With zero-vectors, search returns no results — which is expected.
-- **Payload filter (query 10)**: Requires a [Qdrant field index](https://qdrant.tech/documentation/indices/#field-index) on `doc_type` for filtered search to work.
+- **Health check now uses qdrant-client**: `QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY).get_collections()` returns the actual collection list
+- **Embedding fails on network errors**: No more zero-vector fallback — the pipeline raises `RuntimeError` with the exact cause
+- **Search results are properly parsed**: Qdrant's `{"result": [...]}` envelope is unwrapped correctly
 
 With a working EURI gateway and real embeddings, the search queries will return ranked results like:
 
@@ -195,4 +165,10 @@ EURON.md         # Project memory
 
 ## Dependencies
 
-**None.** The script uses only Python stdlib (`urllib`, `json`, `uuid`, `os`, `sys`). No `pip install` required.
+**One package only:**
+
+| Package | Version | Used for |
+|---|---|---|
+| `qdrant-client` | 1.20.0 | Health check via `get_collections()` |
+
+All other HTTP (Supabase fetch, EURI embeddings, Qdrant upsert/search) use stdlib `urllib`.

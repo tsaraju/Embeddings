@@ -18,6 +18,7 @@ Thumbs.db
 *.swp
 .euron/
 __pycache__/
+__pycache__/pipeline.cpython-314.pyc
 
 # Logs
 *.log
