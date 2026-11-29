@@ -17,6 +17,7 @@ Thumbs.db
 !.vscode/extensions.json
 *.swp
 .euron/
+__pycache__/
 
 # Logs
 *.log
