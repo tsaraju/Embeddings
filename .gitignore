@@ -1,0 +1,23 @@
+# Secrets — .env contains real credentials, never commit it
+.env
+.env.local
+.env.production
+!.env.example
+*.pem
+*.key
+id_rsa*
+credentials.json
+EURON.md
+
+# OS and editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+.euron/
+
+# Logs
+*.log
+logs/
